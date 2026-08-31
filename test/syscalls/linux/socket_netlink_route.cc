@@ -3756,7 +3756,10 @@ struct VethRequest {
 
 struct VethRequest GetVethRequest(uint32_t seq, const char* ifname_first,
                                   const char* ifname_second,
-                                  int peer_netns_fd = -1) {
+                                  int peer_netns_fd = -1,
+                                  int peer_attr_type = IFLA_UNSPEC,
+                                  const void* peer_attr = nullptr,
+                                  int peer_attr_len = 0) {
   struct VethRequest req = {};
   req.hdr.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg));
   req.hdr.nlmsg_type = RTM_NEWLINK;
@@ -3788,6 +3791,10 @@ struct VethRequest GetVethRequest(uint32_t seq, const char* ifname_first,
         if (peer_netns_fd >= 0) {
           addattr(&req.hdr, sizeof(req), IFLA_NET_NS_FD, &peer_netns_fd,
                   sizeof(peer_netns_fd));
+        }
+        if (peer_attr_type != IFLA_UNSPEC) {
+          addattr(&req.hdr, sizeof(req), peer_attr_type, peer_attr,
+                  peer_attr_len);
         }
       }
       peer_data->rta_len = (uint64_t)NLMSG_TAIL(&req.hdr) - (uint64_t)peer_data;
@@ -3932,6 +3939,33 @@ TEST(NetlinkRouteTest, VethAdd) {
       ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
   VethRequest req = GetVethRequest(kSeq, "veth1", "veth2");
   EXPECT_NO_ERRNO(NetlinkRequestAckOrError(fd, kSeq, &req, req.hdr.nlmsg_len));
+
+  // Container runtimes send these attributes for the peer. The link info of the
+  // peer is ignored.
+  const struct {
+    struct rtattr hdr;
+    char kind[8];
+  } link_info = {{RTA_LENGTH(sizeof("veth")), IFLA_INFO_KIND}, "veth"};
+  const uint32_t mtu = 1400;
+  const uint32_t txqlen = 1000;
+  const uint8_t address[ETH_ALEN] = {2, 0, 0, 0, 0, 1};
+  const struct {
+    int type;
+    const void* data;
+    int len;
+  } peer_attrs[] = {
+      {IFLA_LINKINFO, &link_info, sizeof(link_info)},
+      {IFLA_MTU, &mtu, sizeof(mtu)},
+      {IFLA_TXQLEN, &txqlen, sizeof(txqlen)},
+      {IFLA_ADDRESS, address, sizeof(address)},
+  };
+  uint32_t seq = kSeq;
+  for (const auto& attr : peer_attrs) {
+    req = GetVethRequest(++seq, "", "", /*peer_netns_fd=*/-1, attr.type,
+                         attr.data, attr.len);
+    EXPECT_NO_ERRNO(NetlinkRequestAckOrError(fd, seq, &req, req.hdr.nlmsg_len))
+        << "peer attribute " << attr.type;
+  }
 }
 
 TEST(NetlinkRouteTest, DeleteRouteRemovesFirstMatchOnly) {
@@ -4161,6 +4195,32 @@ TEST(NetlinkRouteTest, VethAddRefusedPeerNetnsLeavesNothing) {
         _exit(0);
       }),
       IsPosixErrorOkAndHolds(0));
+}
+
+TEST(NetlinkRouteTest, VethAddRejectsUnsupportedPeerAttr) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  SKIP_IF(IsRunningWithHostinet());
+  // gVisor implements IFLA_NET_NS_PID at neither position.
+  SKIP_IF(!IsRunningOnGvisor());
+
+  const FileDescriptor curr_nsfd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  Cleanup restore_netns = Cleanup([&] {
+    ASSERT_THAT(setns(curr_nsfd.get(), CLONE_NEWNET),
+                SyscallSucceedsWithValue(0));
+  });
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceedsWithValue(0));
+
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  const pid_t pid = getpid();
+  VethRequest req = GetVethRequest(kSeq, "veth1", "veth2", /*peer_netns_fd=*/-1,
+                                   IFLA_NET_NS_PID, &pid, sizeof(pid));
+  EXPECT_THAT(NetlinkRequestAckOrError(fd, kSeq, &req, req.hdr.nlmsg_len),
+              PosixErrorIs(ENOTSUP, _));
+
+  EXPECT_EQ(if_nametoindex("veth1"), 0);
+  EXPECT_EQ(if_nametoindex("veth2"), 0);
 }
 
 TEST(NetlinkRouteTest, VethAddUnnamed) {
